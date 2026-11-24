@@ -76,6 +76,7 @@ function writePicker(apps: AppConfig[], instances: Instance[], alive: Set<number
         match: app.patterns,
         rules: app.routes.map((rule) => ({
           command: rule.command,
+          dir: rule.dir,
           host: hostFor(app, rule.host, "{instance}"),
           hostHeader: rule.hostHeader,
         })),

@@ -92,9 +92,11 @@ The quickest way: start the app, then run `devhost init` inside its folder. It o
 
 - **App name**, suggested from the remote's project name, then the main worktree's folder name, then this worktree's folder name.
 - **Instance folders**, from where the repo's worktrees actually are (`git worktree list`).
-- **One rule per process**: the text to match in its command line (the script path for `node … components/api/src/main.ts`, the package for `node_modules/.bin/vite`) and its hostname. The first rule, frontend dev servers first, gets `{instance}`.
+- **One rule per process**: the text to match in its command line (the script path for `node … components/api/src/main.ts`, the package for `node_modules/.bin/vite`), the folder it runs in when that's a subfolder of the worktree, and its hostname. The first rule, frontend dev servers first, gets `{instance}`.
 
 It shows the hostnames this folder would get, then writes the file. Nothing else looks for unconfigured apps.
+
+Run `devhost init` again in a folder that's already set up and it checks the existing config instead: it lists worktrees the `match` patterns miss and offers patterns for them, shows which rules match something here and which don't, and asks only about processes that have no route yet. If you give a new rule the hostname of a rule that matches nothing here, it offers to replace that rule. Nothing changes unless you confirm. The file is rewritten as formatted JSON, and fields devhost doesn't know are kept.
 
 Or write the file yourself. One JSON file per app in `~/.config/devhost/apps/`. The file name is the app name.
 
@@ -119,6 +121,7 @@ Or write the file yourself. One JSON file per app in `~/.config/devhost/apps/`. 
 | `domain` | Base domain. Defaults to `<app>.test`. It also serves the app's picker page. |
 | `match` | Instance root folders. `~` is expanded, and `*` matches within one path segment. |
 | `routes[].command` | Substring of the listening process's command line (`ps -ww -o command=`). |
+| `routes[].dir` | Optional. The process's working directory, relative to the instance folder, such as `components/kb-site`. Use it when the command line alone (`astro dev`) doesn't tell processes apart. |
 | `routes[].host` | Subdomain under `domain`. `{instance}` is replaced with the instance name. |
 | `routes[].hostHeader` | `"upstream"` sends `Host: localhost:<port>` upstream, for dev servers that reject unknown hosts (Vite does). `X-Forwarded-Host` still has the real name. |
 
@@ -129,7 +132,7 @@ Rules are applied in order. Each one takes the lowest listening port from a matc
 ## Usage
 
 ```sh
-devhost init     # set up the app running in this folder (asks questions)
+devhost init     # set up the app running in this folder, or add what's new (asks questions)
 devhost up       # sync, then print the URLs for the worktree you're in
 devhost ls       # sync, then list all routes
 devhost watch    # sync every 3 seconds (--interval <seconds>)

@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 
 export interface RouteRule {
   command: string;
+  dir?: string;
   host: string;
   hostHeader?: "upstream";
 }

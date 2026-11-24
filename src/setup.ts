@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, normalize } from "node:path";
-import { run, type Listener } from "./discover.ts";
+import { relativeDir, run, type Listener } from "./discover.ts";
 import type { RouteRule } from "./config.ts";
 
 export interface Target {
@@ -65,13 +65,16 @@ export function nameSources(group: Target): NameSource[] {
   return sources.filter((source, index) => sources.findIndex((other) => other.name === source.name) === index);
 }
 
-export function worktreePatterns(group: Target): string[] {
-  const mainName = basename(group.mainRoot);
-  const linked = run("git", ["-C", group.root, "worktree", "list", "--porcelain"])
+export function worktrees(group: Target): string[] {
+  return run("git", ["-C", group.root, "worktree", "list", "--porcelain"])
     .split("\n")
     .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length))
-    .filter((path) => path !== group.mainRoot);
+    .map((line) => line.slice("worktree ".length));
+}
+
+export function worktreePatterns(group: Target): string[] {
+  const mainName = basename(group.mainRoot);
+  const linked = worktrees(group).filter((path) => path !== group.mainRoot);
   const patterns = [group.mainRoot, join(dirname(group.mainRoot), `${mainName}-*`)];
   for (const path of linked) {
     patterns.push(basename(path).startsWith(`${mainName}-`) ? join(dirname(path), `${mainName}-*`) : join(dirname(path), "*"));
@@ -110,21 +113,29 @@ function hostLabel(token: string): string {
   return last.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
 }
 
-export function suggest(group: Target): Suggestion[] {
-  const tokens = group.listeners.map((listener) => ({ listener, token: commandToken(listener, group.root) }));
+export function suggest(group: Target, listeners = group.listeners, taken = new Set<string>()): Suggestion[] {
+  const tokens = listeners.map((listener) => ({ listener, token: commandToken(listener, group.root) }));
   const ordered = [
     ...tokens.filter(({ token }) => frontends.includes(token)),
     ...tokens.filter(({ token }) => !frontends.includes(token)),
   ];
-  const used = new Set<string>();
+  const used = new Set(taken);
+  const primary = !used.has("{instance}");
   return ordered.map(({ listener, token }, index) => {
-    const base = index === 0 ? "{instance}" : `${hostLabel(token)}.{instance}`;
-    let host = base;
-    for (let n = 2; used.has(host); n++) host = index === 0 ? `${n}.{instance}` : `${hostLabel(token)}-${n}.{instance}`;
+    const dir = relativeDir(listener.cwd, group.root);
+    const label = hostLabel(dir === "." ? token : dir);
+    const first = index === 0 && primary;
+    let host = first ? "{instance}" : `${label}.{instance}`;
+    for (let n = 2; used.has(host); n++) host = first ? `${n}.{instance}` : `${label}-${n}.{instance}`;
     used.add(host);
     return {
       listener,
-      rule: { command: token, host, ...(needsHostHeader.includes(token) ? { hostHeader: "upstream" as const } : {}) },
+      rule: {
+        command: token,
+        ...(dir === "." ? {} : { dir }),
+        host,
+        ...(needsHostHeader.includes(token) ? { hostHeader: "upstream" as const } : {}),
+      },
     };
   });
 }

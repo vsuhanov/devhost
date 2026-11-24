@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { basename, dirname } from "node:path";
-import type { AppConfig } from "./config.ts";
+import type { AppConfig, RouteRule } from "./config.ts";
 
 export interface Listener {
   pid: number;
@@ -104,6 +104,19 @@ export function describeWorktree(root: string): { instance: string; branch?: str
   return { instance: sanitize(name.startsWith(prefix) ? name.slice(prefix.length) : name), branch };
 }
 
+export function relativeDir(cwd: string, root: string): string {
+  return cwd === root ? "." : cwd.slice(root.length + 1);
+}
+
+export function ruleMatches(rule: RouteRule, listener: Listener, root: string): boolean {
+  if (!listener.command.includes(rule.command)) return false;
+  return !rule.dir || rule.dir.replace(/^\.\/(?=.)/, "").replace(/\/+$/, "") === relativeDir(listener.cwd, root);
+}
+
+export function describeRule(rule: RouteRule): string {
+  return rule.dir ? `${rule.command} in ${rule.dir}` : rule.command;
+}
+
 export function hostFor(app: AppConfig, template: string, instance: string): string {
   return `${template.replaceAll("{instance}", instance)}.${app.domain}`;
 }
@@ -116,14 +129,14 @@ export function discoverInstance(app: AppConfig, root: string, all: Listener[]):
   const used = new Set<Listener>();
   const routes: Route[] = [];
   for (const rule of app.routes) {
-    const listener = inside.find((candidate) => !used.has(candidate) && candidate.command.includes(rule.command));
+    const listener = inside.find((candidate) => !used.has(candidate) && ruleMatches(rule, candidate, root));
     if (!listener) continue;
     used.add(listener);
     routes.push({
       host: hostFor(app, rule.host, instance),
       upstream: listener.upstream,
       hostHeader: rule.hostHeader,
-      rule: rule.command,
+      rule: describeRule(rule),
       pid: listener.pid,
       process: listener.command,
     });

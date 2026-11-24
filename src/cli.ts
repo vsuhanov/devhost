@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { appByName, loadApps, paths } from "./config.ts";
 import { findRoot, hostFor, listeners, run } from "./discover.ts";
-import { init } from "./init.ts";
+import { init, update } from "./init.ts";
 import { targetFor, tilde } from "./setup.ts";
 import { generatedCaddyfile, loadManual, portOf, saveManual, sync, type SyncResult } from "./sync.ts";
 
@@ -12,7 +12,8 @@ Usage:
   devhost up                              register everything running, print this worktree's URLs
   devhost ls                              register everything running, list all routes
   devhost watch [--interval <seconds>]    keep registering as apps start and stop
-  devhost init [dir]                      set up the app running in dir (default: here), interactively
+  devhost init [dir]                      set up the app running in dir (default: here), interactively;
+                                          if it's already set up, add routes for whatever is new
   devhost add <app>/<instance> <port> [--host <name>] [--host-header upstream]
                                           route a port by hand (host defaults to <instance>)
   devhost rm <app>/<instance> [--host <name>]
@@ -106,10 +107,9 @@ if (values.help || command === "help") {
   const target = targetFor(dir, all);
   if (!target) fail(`${tilde(dir)} isn't inside a git repository`);
   const owner = apps.find((app) => findRoot(app, target.root));
-  if (owner) fail(`${tilde(target.root)} already belongs to ${owner.name}; edit ${tilde(owner.file ?? paths.apps)} to change it`);
-  if (target.listeners.length === 0) fail(`nothing is listening in ${tilde(target.root)}; start the app, then run init again`);
+  if (!owner && target.listeners.length === 0) fail(`nothing is listening in ${tilde(target.root)}; start the app, then run init again`);
   if (!process.stdin.isTTY) fail("init asks questions, so it needs a terminal");
-  if ((await init(target, all)) === "written") {
+  if ((await (owner ? update(owner, target, all) : init(target, all))) === "written") {
     apps = loadApps();
     const result = sync(apps, listeners());
     report(result);
