@@ -1,3 +1,5 @@
+<p align="center"><img src="site/logo.svg" width="160" alt="devhost logo: a cute devil wearing a bow tie"></p>
+
 # devhost
 
 HTTPS hostnames for whatever you're running locally, one set per git worktree, with no changes to your apps.

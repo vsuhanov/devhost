@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { appByName, paths, type AppConfig } from "./config.ts";
 import { discoverAll, hostFor, type Instance, type Listener } from "./discover.ts";
 
 const manualFile = join(paths.state, "manual.json");
 const siteDir = join(paths.state, "site");
-const pickerSource = join(import.meta.dirname, "..", "site", "index.html");
+const siteSource = join(import.meta.dirname, "..", "site");
 export const generatedCaddyfile = join(dirname(paths.caddyfile), "caddy.d", "devhost.caddy");
 
 function writeAtomic(file: string, content: string) {
@@ -64,7 +64,7 @@ function renderCaddy(apps: AppConfig[], instances: Instance[]): string {
 
 function writePicker(apps: AppConfig[], instances: Instance[], alive: Set<number>) {
   mkdirSync(siteDir, { recursive: true });
-  copyFileSync(pickerSource, join(siteDir, "index.html"));
+  cpSync(siteSource, siteDir, { recursive: true });
   const data = {
     generatedAt: new Date().toISOString(),
     apps: [...new Set([...apps.map((app) => app.name), ...instances.map((i) => i.app)])].map((name) => {
