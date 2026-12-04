@@ -2,9 +2,10 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { appByName, loadApps, paths } from "./config.ts";
 import { findRoot, hostFor, listeners, run } from "./discover.ts";
-import { init, update } from "./init.ts";
+import { init, update, type InitOptions, type InitOutcome } from "./init.ts";
 import { targetFor, tilde } from "./setup.ts";
 import { generatedCaddyfile, loadManual, portOf, saveManual, sync, type SyncResult } from "./sync.ts";
+import { findService, locate } from "./urls.ts";
 
 const usage = `devhost: give locally running apps hostnames through Caddy
 
@@ -14,10 +15,18 @@ Usage:
   devhost watch [--interval <seconds>]    keep registering as apps start and stop
   devhost init [dir]                      set up the app running in dir (default: here), interactively;
                                           if it's already set up, add routes for whatever is new
+    --yes                                 accept every suggestion without asking, then write
+    --dry-run                             accept every suggestion and show the result, write nothing
+    --name <app> --domain <domain> --match <glob,...>
+                                          use these instead of the suggestions for a new app
   devhost add <app>/<instance> <port> [--host <name>] [--host-header upstream]
                                           route a port by hand (host defaults to <instance>)
   devhost rm <app>/<instance> [--host <name>]
                                           remove a hand-made route
+  devhost url [name] [--dir <dir>]        print the URL of a service in the worktree at dir (default: here);
+                                          name is the rule's host without {instance}, such as api;
+                                          without a name, the first route
+  devhost urls [--dir <dir>] [--json]     list the service names and URLs of that worktree
   devhost paths                           show config, state and Caddy file locations
 
 Apps are configured in ${paths.apps}/<app>.json`;
@@ -64,6 +73,13 @@ const { values, positionals } = parseArgs({
     host: { type: "string" },
     "host-header": { type: "string" },
     interval: { type: "string" },
+    dir: { type: "string" },
+    json: { type: "boolean" },
+    yes: { type: "boolean", short: "y" },
+    "dry-run": { type: "boolean" },
+    name: { type: "string" },
+    domain: { type: "string" },
+    match: { type: "string" },
     help: { type: "boolean", short: "h" },
   },
 });
@@ -108,8 +124,26 @@ if (values.help || command === "help") {
   if (!target) fail(`${tilde(dir)} isn't inside a git repository`);
   const owner = apps.find((app) => findRoot(app, target.root));
   if (!owner && target.listeners.length === 0) fail(`nothing is listening in ${tilde(target.root)}; start the app, then run init again`);
-  if (!process.stdin.isTTY) fail("init asks questions, so it needs a terminal");
-  if ((await (owner ? update(owner, target, all) : init(target, all))) === "written") {
+  const options: InitOptions = {
+    yes: values.yes,
+    dryRun: values["dry-run"],
+    name: values.name,
+    domain: values.domain,
+    match: values.match?.split(",").map((pattern) => pattern.trim()).filter(Boolean),
+  };
+  if (!options.yes && !options.dryRun && !process.stdin.isTTY) {
+    fail("init asks questions, so it needs a terminal; pass --yes to accept the suggestions, or --dry-run to see them");
+  }
+  if (owner && (options.name || options.domain || options.match)) {
+    process.stdout.write(`${tilde(target.root)} already belongs to ${owner.name}; ignoring --name, --domain and --match\n`);
+  }
+  let outcome: InitOutcome;
+  try {
+    outcome = await (owner ? update(owner, target, all, options) : init(target, all, options));
+  } catch (error) {
+    fail((error as Error).message);
+  }
+  if (outcome === "written") {
     apps = loadApps();
     const result = sync(apps, listeners());
     report(result);
@@ -151,6 +185,24 @@ if (values.help || command === "help") {
   const result = sync(apps, listeners());
   report(result);
   printRoutes(result);
+} else if (command === "url" || command === "urls") {
+  const dir = resolve(values.dir ?? process.cwd());
+  const located = locate(apps, dir);
+  if (!located) fail(`no app in ${paths.apps} matches ${tilde(dir)}`);
+  if (command === "url") {
+    const service = findService(located, rest[0]);
+    if (!service) {
+      const names = located.services.map((item) => item.name || "(first, no name)").join(", ");
+      fail(`no service "${rest[0] ?? ""}" in ${located.app.name}/${located.instance}; available: ${names || "none"}`);
+    }
+    process.stdout.write(`${service.url}\n`);
+  } else if (values.json) {
+    const { app, instance, root, services } = located;
+    process.stdout.write(`${JSON.stringify({ app: app.name, instance, dir: root, services }, null, 2)}\n`);
+  } else {
+    const width = Math.max(0, ...located.services.map((service) => service.name.length));
+    for (const service of located.services) process.stdout.write(`${service.name.padEnd(width)}  ${service.url}\n`);
+  }
 } else if (command === "paths") {
   process.stdout.write(
     [

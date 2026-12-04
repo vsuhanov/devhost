@@ -96,9 +96,18 @@ The quickest way: start the app, then run `devhost init` inside its folder. It o
 - **Instance folders**, from where the repo's worktrees actually are (`git worktree list`).
 - **One rule per process**: the text to match in its command line (the script path for `node … components/api/src/main.ts`, the package for `node_modules/.bin/vite`), the folder it runs in when that's a subfolder of the worktree, and its hostname. The first rule, frontend dev servers first, gets `{instance}`.
 
+Each process is shown with its full command line. When two processes look alike (same command, same folder, as when one launcher starts a normal and a demo copy of a service), it also shows the arguments and environment variables that differ, and suggests an environment variable to tell them apart: `VIOLET_DEMO=1` for the demo copy, `VIOLET_DEMO=` (unset) for the normal one. Values that contain a port are never suggested, because ports change from run to run.
+
 It shows the hostnames this folder would get, then writes the file. Nothing else looks for unconfigured apps.
 
-Run `devhost init` again in a folder that's already set up and it checks the existing config instead: it lists worktrees the `match` patterns miss and offers patterns for them, shows which rules match something here and which don't, and asks only about processes that have no route yet. If you give a new rule the hostname of a rule that matches nothing here, it offers to replace that rule. Nothing changes unless you confirm. The file is rewritten as formatted JSON, and fields devhost doesn't know are kept.
+Run `devhost init` again in a folder that's already set up and it checks the existing config instead: it lists worktrees the `match` patterns miss and offers patterns for them, shows which rules match something here and which don't, and asks only about processes that have no route yet. If you give a new rule the hostname of a rule that matches nothing here, it offers to replace that rule. If a new rule needs an environment variable and an existing rule could still pick the same process, it offers to restrict the existing rule to processes without that variable. Nothing changes unless you confirm. The file is rewritten as formatted JSON, and fields devhost doesn't know are kept.
+
+To run it without questions, from a script or an agent, pass `--dry-run` to accept every suggestion and print the result without writing anything, or `--yes` to accept them and write. For a new app, `--name`, `--domain` and `--match <glob>,<glob>` replace the suggestions. In a folder that's already set up, `--yes` adds folder patterns and rules for what's new but never replaces an existing rule; a new rule whose suggested hostname is taken gets a numbered one instead (`api-2.{instance}`).
+
+```sh
+devhost init --dry-run --name myapp
+devhost init --yes --name myapp
+```
 
 Or write the file yourself. One JSON file per app in `~/.config/devhost/apps/`. The file name is the app name.
 
@@ -124,6 +133,7 @@ Or write the file yourself. One JSON file per app in `~/.config/devhost/apps/`. 
 | `match` | Instance root folders. `~` is expanded, and `*` matches within one path segment. |
 | `routes[].command` | Substring of the listening process's command line (`ps -ww -o command=`). |
 | `routes[].dir` | Optional. The process's working directory, relative to the instance folder, such as `components/kb-site`. Use it when the command line alone (`astro dev`) doesn't tell processes apart. |
+| `routes[].env` | Optional. Environment variables the process must have, such as `{ "VIOLET_DEMO": "1" }`. An empty value means unset or empty. Read with `ps eww`, which shows the environment of your own processes. |
 | `routes[].host` | Subdomain under `domain`. `{instance}` is replaced with the instance name. |
 | `routes[].hostHeader` | `"upstream"` sends `Host: localhost:<port>` upstream, for dev servers that reject unknown hosts (Vite does). `X-Forwarded-Host` still has the real name. |
 
@@ -134,10 +144,13 @@ Rules are applied in order. Each one takes the lowest listening port from a matc
 ## Usage
 
 ```sh
-devhost init     # set up the app running in this folder, or add what's new (asks questions)
+devhost init     # set up the app running in this folder, or add what's new (asks questions;
+                 # --dry-run or --yes to take the suggestions without asking)
 devhost up       # sync, then print the URLs for the worktree you're in
 devhost ls       # sync, then list all routes
 devhost watch    # sync every 3 seconds (--interval <seconds>)
+devhost url api # print a service's URL for the worktree you're in
+devhost urls     # list the service names and URLs for the worktree you're in (--json)
 devhost paths    # where config, state and the generated Caddyfile live
 ```
 
@@ -155,6 +168,18 @@ devhost rm blog/main
 
 Hand-made routes stay until you remove them and show as down while nothing listens on the port.
 
+### Let agents set it up
+
+The repo ships an [agent skill](skills/devhost/SKILL.md) that teaches coding agents (Claude Code, Cursor, Codex, OpenCode and others) to configure devhost for a project: start the app, preview with `devhost init --dry-run`, write with `--yes`, fine-tune the JSON, and look up URLs. Install it with the [`skills`](https://github.com/vercel-labs/skills) CLI:
+
+```sh
+npx skills add vsuhanov/devhost -g             # every agent it detects, for all your projects
+npx skills add vsuhanov/devhost -g -a claude-code   # one agent
+npx skills add vsuhanov/devhost                # only the current project
+```
+
+`npx skills update` pulls newer versions, `npx skills remove devhost` uninstalls it. The skill only drives the `devhost` command, so devhost itself has to be installed first.
+
 ### Keep `watch` running
 
 To have instances show up without running anything, run `devhost watch` from a launchd agent, or just leave it in a terminal tab.
@@ -166,6 +191,14 @@ devhost tells apps nothing, which raises a question: how does the UI on `feature
 - **One hostname per instance for everything the browser talks to.** Let the frontend dev server proxy API paths (Vite's `server.proxy`, for example). The UI calls `/api/...` relative to the page, there's no CORS, and nothing needs to know any hostname.
 - **Get the public URL from the request.** Caddy sends `X-Forwarded-Host` and `X-Forwarded-Proto`. An app that trusts them (most frameworks have a "trust proxy" setting) builds correct absolute URLs behind any proxy, including in production.
 - **Keep cookies host-only.** A cookie with `Domain=.myapp.test` is shared between all instances.
+
+When something does need a URL up front, such as an OAuth redirect or a server-side call to another service, the app's own scripts can ask devhost for it:
+
+```sh
+export API_URL="$(devhost url api 2>/dev/null || echo http://localhost:3001)"
+```
+
+`devhost url <name>` prints the URL for the worktree containing the current folder (or `--dir`). The name is the rule's `host` without `{instance}`: `api.{instance}` is `api`. The full hostname works too. With no name it prints the first route's URL. The URL comes from the config alone, so it works before the service starts. It doesn't sync or touch Caddy. When no app matches the folder or there's no such service, it prints nothing to stdout and exits with 1, so the fallback above kicks in on machines without devhost too. `devhost urls` lists every name, and `devhost urls --json` gives `{ app, instance, dir, services: [{ name, host, url }] }`.
 
 ## Files
 

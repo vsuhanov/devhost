@@ -8,6 +8,7 @@ export interface Listener {
   upstream: string;
   command: string;
   cwd: string;
+  env: Record<string, string>;
 }
 
 export interface Route {
@@ -73,12 +74,28 @@ export function listeners(): Listener[] {
     if (match) commands.set(Number(match[1]), match[2] ?? "");
   }
 
+  const environments = new Map<number, Record<string, string>>();
+  for (const line of run("ps", ["eww", "-o", "pid=,command=", "-p", pids.join(",")]).split("\n")) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = commands.get(pid) ?? "";
+    const rest = match[2]?.startsWith(command) ? match[2].slice(command.length) : "";
+    const env: Record<string, string> = {};
+    for (const pair of rest.trim().split(/ (?=[A-Za-z_][A-Za-z0-9_]*=)/)) {
+      const equals = pair.indexOf("=");
+      if (equals > 0) env[pair.slice(0, equals)] = pair.slice(equals + 1);
+    }
+    environments.set(pid, env);
+  }
+
   return [...sockets.values()].map(({ pid, port, hosts }) => ({
     pid,
     port,
     upstream: upstreamFor(hosts, port),
     command: commands.get(pid) ?? "",
     cwd: cwds.get(pid) ?? "",
+    env: environments.get(pid) ?? {},
   }));
 }
 
@@ -110,11 +127,19 @@ export function relativeDir(cwd: string, root: string): string {
 
 export function ruleMatches(rule: RouteRule, listener: Listener, root: string): boolean {
   if (!listener.command.includes(rule.command)) return false;
+  if (Object.entries(rule.env ?? {}).some(([key, value]) => (listener.env[key] ?? "") !== value)) return false;
   return !rule.dir || rule.dir.replace(/^\.\/(?=.)/, "").replace(/\/+$/, "") === relativeDir(listener.cwd, root);
 }
 
+export function describeEnv(env: Record<string, string> = {}): string {
+  return Object.entries(env)
+    .map(([key, value]) => (value ? `${key}=${value}` : `no ${key}`))
+    .join(", ");
+}
+
 export function describeRule(rule: RouteRule): string {
-  return rule.dir ? `${rule.command} in ${rule.dir}` : rule.command;
+  const env = describeEnv(rule.env);
+  return `${rule.command}${rule.dir ? ` in ${rule.dir}` : ""}${env ? ` with ${env}` : ""}`;
 }
 
 export function hostFor(app: AppConfig, template: string, instance: string): string {

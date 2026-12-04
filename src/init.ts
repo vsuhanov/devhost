@@ -2,8 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { globToRegExp, paths, type AppConfig, type RouteRule } from "./config.ts";
-import { describeRule, discoverInstance, hostFor, relativeDir, type Listener } from "./discover.ts";
-import { nameSources, suggest, tilde, worktreePatterns, worktrees, type Suggestion, type Target } from "./setup.ts";
+import { describeEnv, describeRule, discoverInstance, hostFor, relativeDir, ruleMatches, type Listener } from "./discover.ts";
+import { envDifferences, nameSources, suggest, tilde, worktreePatterns, worktrees, type Suggestion, type Target } from "./setup.ts";
 
 function sanitize(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -15,21 +15,44 @@ function shorten(command: string, width = 100): string {
   return `${command.slice(0, head)}…${command.slice(command.length - (width - head - 1))}`;
 }
 
-export type InitOutcome = "written" | "unchanged" | "cancelled";
+export type InitOutcome = "written" | "planned" | "unchanged" | "cancelled";
+
+export interface InitOptions {
+  yes?: boolean;
+  dryRun?: boolean;
+  name?: string;
+  domain?: string;
+  match?: string[];
+}
 
 interface Session {
+  auto: boolean;
+  dryRun: boolean;
   out: (text?: string) => void;
   ask: (question: string, fallback: string) => Promise<string>;
   confirm: (question: string) => Promise<boolean>;
 }
 
-async function session(work: (session: Session) => Promise<InitOutcome>): Promise<InitOutcome> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+async function session(options: InitOptions, work: (session: Session) => Promise<InitOutcome>): Promise<InitOutcome> {
   const out = (text = "") => process.stdout.write(`${text}\n`);
+  const auto = Boolean(options.yes || options.dryRun);
+  const dryRun = Boolean(options.dryRun);
+  if (auto) {
+    const ask = async (question: string, fallback: string) => {
+      out(`${question}: ${fallback}`);
+      return fallback;
+    };
+    const confirm = async (question: string) => {
+      out(`${question} yes`);
+      return true;
+    };
+    return work({ auto, dryRun, out, ask, confirm });
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
   const ask = async (question: string, fallback: string) => (await rl.question(`${question} [${fallback}]: `)).trim() || fallback;
   const confirm = async (question: string) => !["n", "no"].includes((await rl.question(`${question} [Y/n]: `)).trim().toLowerCase());
   try {
-    return await work({ out, ask, confirm });
+    return await work({ auto, dryRun, out, ask, confirm });
   } catch (error) {
     if ((error as { code?: string }).code !== "ABORT_ERR") throw error;
     out();
@@ -42,20 +65,79 @@ async function session(work: (session: Session) => Promise<InitOutcome>): Promis
 
 function explainRules(s: Session) {
   s.out("One rule per process. A rule matches a process whose command line contains its text,");
-  s.out("and, when it names a folder, whose working directory is that folder of the worktree.");
+  s.out("and, when it names them, whose working directory is that folder of the worktree and whose");
+  s.out("environment has those variables (KEY= means unset or empty).");
   s.out(`Enter keeps the suggestion, "-" leaves the process out. {instance} becomes the worktree name.`);
+}
+
+function wrap(text: string, indent: string): string[] {
+  const width = Math.max(40, (process.stdout.columns ?? 100) - indent.length);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    if (line && line.length + word.length + 1 > width) {
+      lines.push(line);
+      line = "";
+    }
+    for (let rest = line ? `${line} ${word}` : word; ; rest = rest.slice(width)) {
+      if (rest.length <= width) {
+        line = rest;
+        break;
+      }
+      lines.push(rest.slice(0, width));
+    }
+  }
+  if (line) lines.push(line);
+  return lines.map((part) => `${indent}${part}`);
+}
+
+function clip(value: string, width = 70): string {
+  return value.length > width ? `${value.slice(0, width - 1)}…` : value;
+}
+
+function showDifferences(s: Session, listener: Listener, lookalikes: Listener[]) {
+  for (const other of lookalikes) {
+    s.out(`  looks like :${other.port} (pid ${other.pid}); this one differs by:`);
+    const mine = listener.command.split(/\s+/);
+    const theirs = new Set(other.command.split(/\s+/));
+    const args = mine.filter((arg) => !theirs.has(arg));
+    if (args.length) s.out(`    arguments  ${clip(args.join(" "))}`);
+    const keys = envDifferences(listener, [other]);
+    for (const key of keys.slice(0, 12)) {
+      const value = listener.env[key];
+      s.out(`    ${key}=${value ? clip(value) : "(unset)"}${other.env[key] ? `   there: ${clip(other.env[key], 40)}` : ""}`);
+    }
+    if (keys.length > 12) s.out(`    and ${keys.length - 12} more variables`);
+  }
+}
+
+function parseEnv(text: string): Record<string, string> | undefined {
+  const env: Record<string, string> = {};
+  for (const pair of text.split(",").map((item) => item.trim()).filter(Boolean)) {
+    const equals = pair.indexOf("=");
+    if (equals <= 0) return undefined;
+    env[pair.slice(0, equals).trim()] = pair.slice(equals + 1).trim();
+  }
+  return env;
+}
+
+function formatEnv(env: Record<string, string> = {}): string {
+  return Object.entries(env)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(", ");
 }
 
 async function askRule(
   s: Session,
   root: string,
-  { listener, rule }: Suggestion,
+  { listener, rule, lookalikes }: Suggestion,
   hostOk: (host: string) => Promise<boolean>,
 ): Promise<RouteRule | undefined> {
   const dir = relativeDir(listener.cwd, root);
   s.out();
-  s.out(`  :${listener.port}  ${shorten(listener.command, 90)}`);
-  if (dir !== ".") s.out(`  in ${dir}`);
+  s.out(`  :${listener.port}  pid ${listener.pid}${dir === "." ? "" : `  in ${dir}`}`);
+  for (const line of wrap(listener.command, "    ")) s.out(line);
+  showDifferences(s, listener, lookalikes);
   let command: string;
   for (;;) {
     command = await s.ask("    command contains", rule.command);
@@ -71,12 +153,30 @@ async function askRule(
       s.out(`    this process runs in ${dir}`);
     }
   }
+  let env: Record<string, string> = {};
+  if (lookalikes.length || rule.env) {
+    for (;;) {
+      const answer = await s.ask(`    environment (KEY=value, "-" for none)`, formatEnv(rule.env) || "-");
+      const parsed = answer === "-" ? {} : parseEnv(answer);
+      if (!parsed) {
+        s.out("    write it as KEY=value, separated by commas");
+        continue;
+      }
+      const wrong = Object.entries(parsed).find(([key, value]) => (listener.env[key] ?? "") !== value);
+      if (!wrong) {
+        env = parsed;
+        break;
+      }
+      s.out(`    this process has ${wrong[0]}=${listener.env[wrong[0]] ?? ""}`);
+    }
+  }
   let host: string;
   do host = await s.ask("    hostname", rule.host);
   while (!(await hostOk(host)));
   return {
     command,
     ...(folder === "*" ? {} : { dir: folder }),
+    ...(Object.keys(env).length ? { env } : {}),
     host,
     ...(rule.hostHeader && command === rule.command ? { hostHeader: rule.hostHeader } : {}),
   };
@@ -96,6 +196,10 @@ async function write(s: Session, file: string, body: object): Promise<InitOutcom
   s.out();
   s.out(`${tilde(file)}:`);
   s.out(JSON.stringify(body, null, 2));
+  if (s.dryRun) {
+    s.out("Dry run, nothing written.");
+    return "planned";
+  }
   if (!(await s.confirm("Write it?"))) return "cancelled";
   mkdirSync(paths.apps, { recursive: true });
   writeFileSync(file, `${JSON.stringify(body, null, 2)}\n`);
@@ -103,8 +207,8 @@ async function write(s: Session, file: string, body: object): Promise<InitOutcom
   return "written";
 }
 
-export function init(group: Target, all: Listener[]): Promise<InitOutcome> {
-  return session(async (s) => {
+export function init(group: Target, all: Listener[], options: InitOptions = {}): Promise<InitOutcome> {
+  return session(options, async (s) => {
     s.out(`Processes listening in ${tilde(group.root)}:`);
     s.out();
     for (const listener of group.listeners) s.out(`  :${listener.port}  ${shorten(listener.command)}`);
@@ -113,15 +217,16 @@ export function init(group: Target, all: Listener[]): Promise<InitOutcome> {
     const sources = nameSources(group);
     s.out("Name suggestions, best first:");
     for (const source of sources) s.out(`  ${source.name}  (${source.from})`);
-    let name = sources[0]?.name ?? "app";
+    let name = sanitize(options.name ?? "") || sources[0]?.name || "app";
     for (;;) {
       name = sanitize(await s.ask("App name", name));
       if (!name) continue;
       if (!existsSync(join(paths.apps, `${name}.json`))) break;
+      if (s.auto) throw new Error(`${tilde(join(paths.apps, `${name}.json`))} already exists; pass another --name or add these folders to its "match"`);
       s.out(`  ${name}.json already exists; pick another name or add these folders to its "match" by hand.`);
     }
-    const domain = await s.ask("Domain", `${name}.test`);
-    const match = (await s.ask("Instance folders", worktreePatterns(group).join(", ")))
+    const domain = await s.ask("Domain", options.domain ?? `${name}.test`);
+    const match = (await s.ask("Instance folders", (options.match ?? worktreePatterns(group)).join(", ")))
       .split(",")
       .map((pattern) => pattern.trim())
       .filter(Boolean);
@@ -147,8 +252,8 @@ export function init(group: Target, all: Listener[]): Promise<InitOutcome> {
   });
 }
 
-export function update(app: AppConfig, group: Target, all: Listener[]): Promise<InitOutcome> {
-  return session(async (s) => {
+export function update(app: AppConfig, group: Target, all: Listener[], options: InitOptions = {}): Promise<InitOutcome> {
+  return session(options, async (s) => {
     const file = app.file ?? join(paths.apps, `${app.name}.json`);
     s.out(`${tilde(group.root)} belongs to ${app.name} (${tilde(file)}); checking it against what's here.`);
 
@@ -195,7 +300,8 @@ export function update(app: AppConfig, group: Target, all: Listener[]): Promise<
     } else {
       s.out(`${unrouted.length} process${unrouted.length > 1 ? "es" : ""} listening here without a route.`);
       explainRules(s);
-      for (const suggestion of suggest(group, unrouted, taken)) {
+      const avoid = s.auto ? new Set([...taken, ...app.routes.map((rule) => rule.host)]) : taken;
+      for (const suggestion of suggest(group, unrouted, avoid)) {
         const rule = await askRule(s, group.root, suggestion, async (host) => {
           if (taken.has(host)) {
             s.out(`    ${host} is already in use here`);
@@ -209,6 +315,22 @@ export function update(app: AppConfig, group: Target, all: Listener[]): Promise<
         const index = routes.findIndex((other) => other.host === rule.host);
         if (index >= 0) routes[index] = rule;
         else routes.push(rule);
+        const marks = Object.entries(rule.env ?? {}).filter(([, value]) => value);
+        for (const [position, other] of routes.entries()) {
+          if (other === rule || !ruleMatches(other, suggestion.listener, group.root)) continue;
+          const pid = routed(other)?.pid;
+          const holder = group.listeners.find((listener) => listener.pid === pid);
+          const fence = Object.fromEntries(marks.filter(([key]) => !(key in (other.env ?? {})) && !holder?.env[key]).map(([key]) => [key, ""]));
+          if (!Object.keys(fence).length) continue;
+          const question = `    the rule for "${describeRule(other)}" (${other.host}) can also pick this process. Restrict it to ${describeEnv(fence)}?`;
+          if (await s.confirm(question)) routes[position] = {
+              command: other.command,
+              ...(other.dir ? { dir: other.dir } : {}),
+              env: { ...other.env, ...fence },
+              host: other.host,
+              ...(other.hostHeader ? { hostHeader: other.hostHeader } : {}),
+            };
+        }
       }
     }
 

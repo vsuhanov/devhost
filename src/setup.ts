@@ -13,6 +13,7 @@ export interface Target {
 export interface Suggestion {
   listener: Listener;
   rule: RouteRule;
+  lookalikes: Listener[];
 }
 
 const home = homedir();
@@ -113,26 +114,69 @@ function hostLabel(token: string): string {
   return last.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
 }
 
+const noisyEnv = new Set(["_", "PWD", "OLDPWD", "SHLVL", "TERM_SESSION_ID", "ITERM_SESSION_ID", "__CF_USER_TEXT_ENCODING", "COLUMNS", "LINES"]);
+
+export function envDifferences(listener: Listener, others: Listener[]): string[] {
+  const keys = new Set([listener, ...others].flatMap((item) => Object.keys(item.env)));
+  return [...keys]
+    .filter((key) => !noisyEnv.has(key) && others.some((other) => (other.env[key] ?? "") !== (listener.env[key] ?? "")))
+    .sort();
+}
+
+export function lookalikesOf(listener: Listener, all: Listener[], root: string): Listener[] {
+  const token = commandToken(listener, root);
+  return all.filter(
+    (other, index, list) =>
+      other.pid !== listener.pid &&
+      other.cwd === listener.cwd &&
+      commandToken(other, root) === token &&
+      list.findIndex((item) => item.pid === other.pid) === index,
+  );
+}
+
+function mentionsPort(value: string, listeners: Listener[]): boolean {
+  return listeners.some((listener) => new RegExp(`(^|\\D)${listener.port}(\\D|$)`).test(value));
+}
+
+export function envMarker(listener: Listener, lookalikes: Listener[]): Record<string, string> | undefined {
+  const everyone = [listener, ...lookalikes];
+  let best: { key: string; size: number } | undefined;
+  for (const member of everyone) {
+    for (const [key, value] of Object.entries(member.env)) {
+      if (!value || noisyEnv.has(key) || mentionsPort(value, everyone) || everyone.every((other) => other.env[key])) continue;
+      const size = key.length + value.length;
+      if (!best || size < best.size || (size === best.size && key < best.key)) best = { key, size };
+    }
+  }
+  return best ? { [best.key]: listener.env[best.key] ?? "" } : undefined;
+}
+
 export function suggest(group: Target, listeners = group.listeners, taken = new Set<string>()): Suggestion[] {
-  const tokens = listeners.map((listener) => ({ listener, token: commandToken(listener, group.root) }));
-  const ordered = [
-    ...tokens.filter(({ token }) => frontends.includes(token)),
-    ...tokens.filter(({ token }) => !frontends.includes(token)),
-  ];
+  const items = listeners.map((listener) => {
+    const lookalikes = lookalikesOf(listener, group.listeners, group.root);
+    const env = envMarker(listener, lookalikes);
+    const marked = Object.entries(env ?? {}).find(([, value]) => value);
+    return { listener, lookalikes, env, marked, token: commandToken(listener, group.root) };
+  });
+  const rank = ({ token, marked }: (typeof items)[number]) => (frontends.includes(token) ? 0 : 1) + (marked ? 2 : 0);
+  const ordered = [...items].sort((a, b) => rank(a) - rank(b));
   const used = new Set(taken);
   const primary = !used.has("{instance}");
-  return ordered.map(({ listener, token }, index) => {
+  return ordered.map(({ listener, lookalikes, env, marked, token }, index) => {
     const dir = relativeDir(listener.cwd, group.root);
-    const label = hostLabel(dir === "." ? token : dir);
+    const base = hostLabel(dir === "." ? token : dir);
+    const label = marked ? `${hostLabel(marked[0].split("_").pop() ?? "")}-${base}` : base;
     const first = index === 0 && primary;
     let host = first ? "{instance}" : `${label}.{instance}`;
     for (let n = 2; used.has(host); n++) host = first ? `${n}.{instance}` : `${label}-${n}.{instance}`;
     used.add(host);
     return {
       listener,
+      lookalikes,
       rule: {
         command: token,
         ...(dir === "." ? {} : { dir }),
+        ...(env ? { env } : {}),
         host,
         ...(needsHostHeader.includes(token) ? { hostHeader: "upstream" as const } : {}),
       },

@@ -190,13 +190,14 @@
         code("feature-x"),
         ".",
       ]),
-      el("p", {}, "Then each rule below runs in order. It picks the first process inside the instance whose command line contains the text (and, when a folder is given, whose working directory is that folder of the instance), takes its lowest listening port, and gives it the hostname. A process is used once at most, and ports don't matter, only commands and folders."),
+      el("p", {}, "Then each rule below runs in order. It picks the first process inside the instance whose command line contains the text (and, when given, whose working directory is that folder of the instance and whose environment has those variables), takes its lowest listening port, and gives it the hostname. A process is used once at most, and ports don't matter, only commands and folders."),
       el("ol", {}, app.rules.map((rule, index) =>
         el("li", {}, [
           el("span", { className: "rule-host", textContent: rule.host }),
           " ← command contains ",
           code(rule.command),
           rule.dir ? [", running in ", code(rule.dir)] : null,
+          ...Object.entries(rule.env ?? {}).map(([key, value]) => value ? [", with ", code(`${key}=${value}`)] : [", without ", code(key)]),
           rule.hostHeader === "upstream" ? el("span", { className: "note", textContent: " (sent with Host: localhost, which Vite needs)" }) : null,
           index === 0 ? el("span", { className: "note", textContent: " · first rule, so it's the main link and the card title" }) : null,
         ].flat()),
